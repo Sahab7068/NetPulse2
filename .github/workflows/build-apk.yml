@@ -1,0 +1,145 @@
+name: Build NetPulse (APK + AAB)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The project can be uploaded either as normal files or as the single
+      # NetPulse-Android-Project.zip (easier from a phone). Both work.
+      - name: Locate project
+        id: loc
+        run: |
+          if [ -f NetPulse-Android-Project.zip ]; then
+            unzip -q -o NetPulse-Android-Project.zip
+            DIR=NetPulse
+          elif [ -f settings.gradle.kts ]; then
+            DIR=.
+          elif [ -f NetPulse/settings.gradle.kts ]; then
+            DIR=NetPulse
+          else
+            echo "::error::Project not found. Upload NetPulse-Android-Project.zip or the project files to the repository root."
+            exit 1
+          fi
+          if [ ! -f "$DIR/settings.gradle.kts" ]; then
+            echo "::error::settings.gradle.kts not found in $DIR"
+            exit 1
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate project files
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          echo "Project files look complete."
+
+      - name: Build debug APK
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPulse-debug-apk
+          path: ${{ steps.loc.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      # Secrets cannot be tested directly in "if:", so check them in a step.
+      - name: Check release signing secrets
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets found."
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets are NOT configured (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). Only the debug APK was built. No signed release APK/AAB was produced."
+            {
+              echo "## Release build skipped"
+              echo "The signing secrets are missing, so **no signed release APK or AAB was produced**."
+              echo "The debug APK was built and uploaded. Do not publish the debug APK to the Play Store."
+              echo "Add the secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD, then run this workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Decode keystore
+        if: steps.sign.outputs.available == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK and AAB
+        if: steps.sign.outputs.available == 'true'
+        working-directory: ${{ steps.loc.outputs.dir }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --stacktrace
+
+      - name: Verify release outputs are signed
+        if: steps.sign.outputs.available == 'true'
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          test -f app/build/outputs/apk/release/app-release.apk
+          test -f app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify app/build/outputs/bundle/release/app-release.aab
+          echo "## Release build OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "Signed release APK and AAB were produced." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release APK
+        if: steps.sign.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPulse-release-apk
+          path: ${{ steps.loc.outputs.dir }}/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload release AAB
+        if: steps.sign.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPulse-release-aab
+          path: ${{ steps.loc.outputs.dir }}/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
